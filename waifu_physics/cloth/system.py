@@ -7,12 +7,29 @@ F32 = np.float32
 
 
 def stiffness(value, dt, iterations):
-    """Chaos PBD exponential parameter fit, with exact endpoints."""
+    """The fraction of a constraint's error one pass removes, from a 0..1 setting (cloth-reference.md).
+
+    The setting first runs along a steep curve, 1000**v rescaled to 0..1, read as the fraction removed per 1/120 s
+    pass; a step of dt in `iterations` passes then compounds it over 120*dt/iterations such passes. 0 and 1 are kept
+    exact."""
     v = np.clip(np.asarray(value, np.float32), 0, 1)
-    fit = (np.exp(F32(math.log(1000)) * v) - F32(1)) / F32(999)
+    per_pass = (np.power(F32(1000), v) - F32(1)) / F32(999)
+    passes = F32(F32(120) * F32(dt) / F32(iterations))
     with np.errstate(divide="ignore", invalid="ignore"):
-        out = F32(1) - np.exp(np.log(F32(1)-fit) * F32(F32(dt)*F32(120)/F32(iterations)))
+        out = F32(1) - np.power(F32(1) - per_pass, passes)
     return np.where(v <= 1e-8, 0, np.where(v >= 1, 1, out)).astype(np.float32)
+
+
+def predictor_interval(damping, step):
+    """How far the prediction carries the velocity over a step: the time integral of a velocity that decays by the
+    damping setting's fraction every 1/60 s (exactly the step with no damping, nothing when fully damped)."""
+    d = float(np.clip(damping, 0, 1))
+    if d > 1 - 1e-4:
+        return F32(0)
+    if d <= 1e-8:
+        return F32(step)
+    decay = F32(-F32(60) * F32(np.log(F32(1) - F32(d))))      # per second
+    return F32((F32(1) - F32(np.exp(-decay * F32(step)))) / decay)
 
 
 def _rotation(quaternion):
@@ -39,6 +56,15 @@ def _axis_angle(rotation):
     return axis, angle
 
 
+def _velocity_scale(user, ratio):
+    """A velocity scale as the game applies it while its step is filtered: the user's scale times the filtered step's
+    ratio to the frame's, unless that exceeds one, when the ratio alone is held to one."""
+    combined = ratio * user
+    if combined <= 1:
+        return combined
+    return min(max(ratio, 0.), 1.) * min(max(user, 0.), 1.)
+
+
 def _axis_rotation(axis, angle):
     if angle == 0:
         return np.eye(3)
@@ -55,9 +81,21 @@ class System:
     reference origin) tuple preserves rotations about a moving reference bone.
     colliders: shared list of Kawaii-compatible Shape objects. Optional
     velocity/angular_velocity attributes use cm/s and radians/s.
+
+    time_smoothing: the game's skeletal-mesh cloth does not step by the frame's
+    time. Its step starts at START_STEP and moves STEP_FILTER of the way toward
+    each frame's time, so after a reset it runs ahead for a few dozen frames and
+    eases through frame-rate changes. On by default, as the game runs it.
     """
-    def __init__(self, meshes, gravity=(0., 0., -980.665)):
+    START_STEP = 1. / 30.
+    STEP_FILTER = .1
+    AIR_DENSITY = 1.225e-6        # kg/cm^3 (1.225 kg/m^3)
+
+    def __init__(self, meshes, gravity=(0., 0., -980.665), time_smoothing=True):
         self.meshes = list(meshes)
+        self.time_smoothing = bool(time_smoothing)
+        self.filtered_dt = F32(self.START_STEP)
+        self.fresh = True
         self.gravity = np.asarray(gravity, np.float32)
         self.starts = np.asarray(np.r_[0, np.cumsum([len(m.positions) for m in meshes])], np.int32)
         self.n = int(self.starts[-1])
@@ -81,6 +119,10 @@ class System:
         # integrated damping, edge k, bending k, area k, tether k, scale, thickness, friction
         self.params = np.zeros((self.ng, 8), np.float32)
         self.full_targets = [m.original_positions.copy() for m in meshes]
+        # Air: each cloth's triangles (scene indices), and the wind they move through (world cm/s).
+        self.air_triangles = [np.asarray(m.triangles, np.int64).reshape(-1, 3) + int(self.starts[g])
+                              for g, m in enumerate(meshes)]
+        self.wind = np.zeros(3, np.float32)
         self.shapes = np.empty((0, 25), np.float32)
         self.shape_starts = np.zeros(self.ng+1, np.int32)
         self.step_dt = F32(0)
@@ -125,6 +167,8 @@ class System:
         self.p[:] = self.target[:] = self.x
         self.v.fill(0)
         self.anim_vel.fill(0)
+        self.filtered_dt = F32(self.START_STEP)
+        self.fresh = True
 
     def set_colliders(self, colliders, dt=None):
         colliders = list(colliders or ())
@@ -164,6 +208,37 @@ class System:
         self.shapes = new_shapes
         self.shape_starts = np.asarray(starts, np.int32)
 
+    def _add_air(self, g, cfg):
+        """Drag and lift on every triangle from the air flowing past it, as accelerations of its particles.
+
+        Each triangle meets the flow u = wind - (its particles' mean velocity) with the side u reaches. With n that
+        side's unit normal and A the triangle's area, drag pushes along u in proportion to how squarely the flow meets
+        the face, and lift pushes across the flow toward n:
+            F = (rho/2) A [drag (u.n) u + lift (|u|^2 n - (u.n) u)]
+        and every particle of the triangle receives the whole of F (divided by its own mass)."""
+        drag, lift = F32(cfg.drag), F32(cfg.lift)
+        tris = self.air_triangles[g]
+        if (drag <= 0 and lift <= 0) or not len(tris):
+            return
+        p0, p1, p2 = self.x[tris[:, 0]], self.x[tris[:, 1]], self.x[tris[:, 2]]
+        # The face normal by the triangle's winding; flow exactly along the face counts as meeting this side.
+        face = np.cross(p1 - p0, p2 - p0)
+        twice_area = np.sqrt(np.sum(face*face, axis=1))
+        usable = twice_area > F32(1e-8)
+        normal = np.zeros_like(face)
+        normal[usable] = face[usable] / twice_area[usable, None]
+        flow = self.wind - (self.v[tris[:, 0]] + self.v[tris[:, 1]] + self.v[tris[:, 2]]) * F32(1/3)
+        meets = np.sum(flow*normal, axis=1)
+        side = np.where(meets >= 0, F32(1), F32(-1))
+        facing, meets = normal*side[:, None], meets*side
+        speed2 = np.sum(flow*flow, axis=1)
+        scale = F32(self.AIR_DENSITY*.25) * twice_area
+        force = scale[:, None] * (drag*meets[:, None]*flow + lift*(speed2[:, None]*facing - meets[:, None]*flow))
+        total = np.zeros_like(self.x)
+        for corner in range(3):
+            np.add.at(total, tris[:, corner], force)
+        self.acceleration += total * self.inv_mass[:, None]
+
     def _local_damping(self, g, cfg):
         sl = slice(self.starts[g], self.starts[g+1])
         dynamic = self.inv_mass[sl] > 0
@@ -199,16 +274,13 @@ class System:
         if backend is None:
             from .native import backend as default_backend
             backend = default_backend()
-        old_shapes = self.shapes.copy()
-        old_shape_starts = self.shape_starts.copy()
-        if colliders is not None:
-            self.set_colliders(colliders, dt)
-        frame_shapes = self.shapes.copy()
-        shape_rotations = []
-        if (old_shapes.shape == frame_shapes.shape and np.array_equal(old_shapes[:, 0], frame_shapes[:, 0])
-                and np.array_equal(old_shape_starts, self.shape_starts)):
-            for new, old in zip(frame_shapes, old_shapes):
-                shape_rotations.append(_axis_angle(new[4:13].reshape(3, 3)@old[4:13].reshape(3, 3).T))
+        frame_dt = dt
+        if self.time_smoothing:
+            dt = F32(self.filtered_dt + (F32(frame_dt) - self.filtered_dt) * F32(self.STEP_FILTER))
+            self.filtered_dt = dt
+        # The first step after a reset inherits the reference motion at the user's scale.
+        ratio = 1. if self.fresh else float(dt) / float(frame_dt)
+        self.fresh = False
         old_target = self.target.copy()
         frame_target = self.target.copy()
         angular_fields = [None]*self.ng
@@ -227,32 +299,49 @@ class System:
                 if matrix.shape != (4, 4) or not np.all(np.isfinite(matrix)):
                     raise ValueError("cloth motion must be a finite rigid 4x4 transform")
                 axis, angle = _axis_angle(matrix[:3, :3])
-                rotation = _axis_rotation(axis, angle*(1 if teleport else 1-cfg.angular_velocity_scale))
+                angular = _velocity_scale(cfg.angular_velocity_scale, ratio)
+                linear = _velocity_scale(cfg.linear_velocity_scale, ratio)
+                rotation = _axis_rotation(axis, angle*(1 if teleport else 1-angular))
                 full_delta = matrix[:3, :3]@origin+matrix[:3, 3]-origin
-                translation = full_delta*(1 if teleport else 1-cfg.linear_velocity_scale)
+                translation = full_delta*(1 if teleport else 1-linear)
                 self.x[sl] = (self.x[sl]-origin)@rotation.T+origin+translation
                 self.v[sl] = self.v[sl]@rotation.T
                 old_target[sl] = (old_target[sl]-origin)@rotation.T+origin+translation
+                # The cloth's colliders start the step carried the same way, so their motion within the step is
+                # relative to the residual. (Colliders not resampled this frame stay where they were.)
+                rows = slice(self.shape_starts[g], self.shape_starts[g+1])
+                if colliders is not None and len(self.shapes[rows]):
+                    shapes = self.shapes[rows]
+                    shapes[:, 1:4] = (shapes[:, 1:4]-origin)@rotation.T+origin+translation
+                    turned = rotation@shapes[:, 4:13].reshape(-1, 3, 3)
+                    shapes[:, 4:13] = turned.reshape(-1, 9)
+                    self.shapes[rows] = shapes
                 if not teleport:
                     omega = axis*(angle/dt)
                     reference = matrix[:3, :3]@origin+matrix[:3, 3]
                     angular_fields[g] = omega, reference
             frame_target[sl] = new_targets[g][m.representatives]
             self.iterations[g] = max(1, min(int(cfg.max_iterations), int(math.floor(60*dt*cfg.iterations+.5))))
+        old_shapes = self.shapes.copy()
+        old_shape_starts = self.shape_starts.copy()
+        if colliders is not None:
+            self.set_colliders(colliders, dt)
+        frame_shapes = self.shapes.copy()
+        shape_rotations = []
+        if (old_shapes.shape == frame_shapes.shape and np.array_equal(old_shapes[:, 0], frame_shapes[:, 0])
+                and np.array_equal(old_shape_starts, self.shape_starts)):
+            for new, old in zip(frame_shapes, old_shapes):
+                shape_rotations.append(_axis_angle(new[4:13].reshape(3, 3)@old[4:13].reshape(3, 3).T))
         substeps = max((max(1, int(m.settings.substeps)) for m in self.meshes), default=1)
         self.step_dt = F32(dt/substeps)
         for g, m in enumerate(self.meshes):
-            cfg, iterations = m.settings, int(self.iterations[g])
+            cfg = m.settings
+            # The passes run (self.iterations) scale with the step; each pass's stiffness is set for the configured
+            # passes per 1/60 s, as the game's solver sets it.
+            iterations = max(1, min(int(cfg.iterations), int(cfg.max_iterations)))
             sl = slice(self.starts[g], self.starts[g+1])
-            damping = float(np.clip(cfg.damping, 0, 1))
-            if damping > 1-1e-4:
-                integrated = 0
-            elif damping > 1e-8:
-                rate = F32(np.log(F32(1)-F32(damping))*F32(60))
-                integrated = F32((np.exp(F32(rate*self.step_dt))-F32(1))/rate)
-            else:
-                integrated = self.step_dt
-            self.params[g] = [integrated, stiffness(cfg.edge_stiffness, self.step_dt, iterations),
+            self.params[g] = [predictor_interval(cfg.damping, self.step_dt),
+                              stiffness(cfg.edge_stiffness, self.step_dt, iterations),
                               stiffness(cfg.bending_stiffness, self.step_dt, iterations),
                               stiffness(cfg.area_stiffness, self.step_dt, iterations),
                               stiffness(cfg.tether_stiffness, self.step_dt, 1), cfg.tether_scale,
@@ -275,6 +364,7 @@ class System:
                 if angular_fields[g] is not None:
                     omega, reference = angular_fields[g]
                     self.acceleration[sl] -= np.cross(omega, np.cross(omega, self.x[sl]-reference))
+                self._add_air(g, m.settings)
                 self._local_damping(g, m.settings)
             backend.simulate_once(self)
         self.shapes[:] = frame_shapes
@@ -297,7 +387,8 @@ class System:
     def snapshot(self):
         return {"x": self.x.copy(), "v": self.v.copy(), "target": self.target.copy(),
                 "full_targets": [a.copy() for a in self.full_targets], "gravity": self.gravity.copy(),
-                "shapes": self.shapes.copy(), "shape_starts": self.shape_starts.copy()}
+                "shapes": self.shapes.copy(), "shape_starts": self.shape_starts.copy(),
+                "filtered_dt": F32(self.filtered_dt), "fresh": self.fresh}
 
     def restore(self, state):
         for name in ("x", "v", "target", "gravity"):
@@ -306,6 +397,9 @@ class System:
         self.full_targets = [a.copy() for a in state["full_targets"]]
         self.shapes = state["shapes"].copy()
         self.shape_starts = state["shape_starts"].copy()
+        # States saved before the step was filtered restart its filter.
+        self.filtered_dt = F32(state.get("filtered_dt", self.START_STEP))
+        self.fresh = bool(state.get("fresh", True))
 
     @staticmethod
     def interpolate(a, b, alpha):

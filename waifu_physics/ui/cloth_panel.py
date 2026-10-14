@@ -68,7 +68,8 @@ def draw_settings(layout, context, obj):
     column.use_property_split = True
     for name in ("max_distance", "density", "damping", "local_damping", "edge_stiffness", "bending_stiffness",
                  "area_stiffness", "tether_stiffness", "tether_scale", "anim_drive_stiffness", "anim_drive_damping",
-                 "thickness", "friction", "gravity_scale", "linear_velocity_scale", "angular_velocity_scale",
+                 "thickness", "friction", "drag", "lift", "gravity_scale", "linear_velocity_scale",
+                 "angular_velocity_scale",
                  "iterations", "max_iterations", "substeps", "teleport_distance"):
         column.prop(props, name)
     column.prop(props, "use_all_colliders")

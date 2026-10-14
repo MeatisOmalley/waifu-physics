@@ -44,14 +44,14 @@ class ClothBuildTests(unittest.TestCase):
         self.assertEqual(m.inv_mass[0], 0)
         self.assertEqual(len(m.tethers), 3)
         self.assertTrue(np.all(m.max_distance[1:] == 40))
-        self.assertEqual(System([m]).n, 4)
+        self.assertEqual(System([m], time_smoothing=False).n, 4)
 
     def test_welding_retains_full_render_vertex_mapping(self):
         build, _, System, _ = api()
         p = [[0, 0, 0], [10, 0, 0], [0, 10, 0], [.0004, 0, 0]]
         m = build(p, [[0, 1, 2], [3, 1, 2]])
         self.assertEqual(len(m.positions), 3)
-        s = System([m])
+        s = System([m], time_smoothing=False)
         s.x[0, 2] = 3
         out = s.render_positions(0)
         np.testing.assert_array_equal(out[0], out[3])
@@ -75,7 +75,7 @@ class ClothBuildTests(unittest.TestCase):
         c = [[1, 0, 0], [1, 0, 0], [1, 0, 0], [1, 0, 1]]
         m = build(p, [[0, 1, 2]], c)
         self.assertEqual(len(m.positions), 3)
-        s = System([m])
+        s = System([m], time_smoothing=False)
         s.x[:, 2] += 7
         np.testing.assert_allclose(s.render_positions(0)[3], [2, 3, 9], atol=1e-6)
 
@@ -83,7 +83,7 @@ class ClothBuildTests(unittest.TestCase):
         build, _, System, _ = api()
         p = [[0, 0, 0], [10, 0, 0], [0, 10, 0], [12, 0, 2]]
         c = [[1, 0, 0], [1, 0, 0], [1, 0, 0], [1, 0, 1]]
-        s = System([build(p, [[0, 1, 2]], c)])
+        s = System([build(p, [[0, 1, 2]], c)], time_smoothing=False)
         np.testing.assert_allclose(s.render_positions(0)[3], p[3], atol=1e-6)
         # Unbounded barycentrics also preserve the rider's affine extrapolation.
         s.x[1, 0] = 20
@@ -95,7 +95,7 @@ class ClothBuildTests(unittest.TestCase):
         c = [[1, 0, 0]] * 3 + [[0, 0, 0]] * 3
         m = build(p, [[0, 1, 2], [3, 4, 5]], c)
         self.assertEqual(len(m.positions), 3)
-        s = System([m])
+        s = System([m], time_smoothing=False)
         target = np.asarray(p, float) + [0, 0, 10]
         s.reset([target])
         np.testing.assert_allclose(s.render_positions(0)[3:], target[3:])
@@ -104,7 +104,7 @@ class ClothBuildTests(unittest.TestCase):
         build, _, System, ref = api()
         m = build([[0, 0, 0], [10, 0, 0], [0, 10, 0]], [[0, 0, 1], [0, 1, 2]])
         self.assertEqual(len(m.triangles), 1)
-        s = System([build([], [])])
+        s = System([build([], [])], time_smoothing=False)
         s.step_frame(1 / 60, backend=ref)
         self.assertEqual(s.render_positions(0).shape, (0, 3))
 
@@ -127,7 +127,7 @@ class ClothBuildTests(unittest.TestCase):
         build, Settings, System, ref = api()
         cfg = Settings(edge_stiffness=0, bending_stiffness=0, area_stiffness=0,
                        tether_stiffness=0, gravity_scale=0, damping=.01, max_distance=1e6)
-        s = System([build([[0, 0, 0], [10, 0, 0], [0, 10, 0]], [[0, 1, 2]], settings=cfg)])
+        s = System([build([[0, 0, 0], [10, 0, 0], [0, 10, 0]], [[0, 1, 2]], settings=cfg)], time_smoothing=False)
         s.v[:] = [10, 0, 0]
         dt = 1 / 60
         length = (np.exp(np.log(.99) * 60 * dt) - 1) / (np.log(.99) * 60)
@@ -141,7 +141,7 @@ class ClothBuildTests(unittest.TestCase):
                        tether_stiffness=0, damping=0)
         p = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0]], float)
         m = build(p, [[0, 1, 2]], [[0, 0, 0], [.005, 0, 0], [1, 0, 0]], cfg)
-        s = System([m])
+        s = System([m], time_smoothing=False)
         s.step_frame(1 / 60, backend=ref)
         np.testing.assert_array_equal(s.x[0], p[0])
         self.assertAlmostEqual(float(s.x[1, 2]), -.2, places=6)
@@ -155,7 +155,7 @@ class ClothBuildTests(unittest.TestCase):
         cfg = Settings(edge_stiffness=0, bending_stiffness=0, area_stiffness=0,
                        tether_stiffness=0, damping=0, gravity_scale=0, anim_drive_damping=0)
         p = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0]], float)
-        s = System([build(p, [[0, 1, 2]], [[1, .5, 0]] * 3, cfg)])
+        s = System([build(p, [[0, 1, 2]], [[1, .5, 0]] * 3, cfg)], time_smoothing=False)
         s.x[:, 2] = 10
         k = 1 - (1 - (1000 ** (7 / 15) - 1) / 999) ** 2
         s.step_frame(1 / 60, backend=ref)

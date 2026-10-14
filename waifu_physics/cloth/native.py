@@ -8,7 +8,7 @@ import numpy as np
 
 from . import step_numpy
 
-VERSION = 1
+VERSION = 2
 LIBRARY = "waifu_cloth_step.dll" if sys.platform == "win32" else "waifu_cloth_step.so" if sys.platform.startswith("linux") else None
 DLL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", LIBRARY or "waifu_cloth_step")
 POINTER_FIELDS = (

@@ -32,6 +32,9 @@ class Settings:
     anim_drive_damping: float = 1.0
     thickness: float = 1.0
     friction: float = .8
+    # Aerodynamic drag and lift coefficients for cloth moving through air (see cloth-reference.md).
+    drag: float = .035
+    lift: float = .035
 
 
 @dataclass
@@ -255,19 +258,24 @@ def build(positions, triangles, channels=None, settings=None):
     for row in dict.fromkeys(tuple(sorted(row)) for row in faces):
         if not np.any(inv_mass[list(row)]):
             continue
+        # Each corner against its opposite edge, as the weight t of the edge's first end at the corner's foot
+        # (clamped to the edge). The corner whose foot lands nearest the edge's middle is used; one only replaces
+        # the first corner when strictly nearer than both others (so ties keep the first).
         choices = []
         for k in range(3):
-            a, b, d = row[k], row[(k+1)%3], row[(k+2)%3]
-            e = wp[d]-wp[b]
-            bary = float(np.clip(e@(wp[d]-wp[a])/(e@e), 0, 1))
-            choices.append(((a, b, d), bary))
-        # Strict comparisons reproduce the engine's tie preference (first).
-        dist = [abs(b-.5) for _, b in choices]
-        pick = 2 if dist[2] < dist[1] and dist[2] < dist[0] else 1 if dist[1] < dist[0] and dist[1] < dist[2] else 0
-        row, bary = choices[pick]
-        area_rows.append(row)
-        barys.append(bary)
-        area_lengths.append(np.linalg.norm(wp[row[0]]-((wp[row[1]]-wp[row[2]])*bary+wp[row[2]])))
+            corner, near, far = row[k], row[(k+1)%3], row[(k+2)%3]
+            edge = wp[near]-wp[far]
+            t = float(np.clip((wp[corner]-wp[far])@edge/(edge@edge), 0, 1))
+            choices.append(((corner, near, far), t, abs(t-.5)))
+        pick = 0
+        for k in (1, 2):
+            if all(choices[k][2] < choices[j][2] for j in range(3) if j != k):
+                pick = k
+        corners, t, _ = choices[pick]
+        area_rows.append(corners)
+        barys.append(t)
+        foot = wp[corners[1]]*t + wp[corners[2]]*(1-t)
+        area_lengths.append(np.linalg.norm(wp[corners[0]]-foot))
     area_rows = _array(area_rows, 3)
     tethers, tether_length = _tethers(wp, neighbors, inv_mass == 0)
     edge_order, edge_colors = _color(edges, inv_mass)

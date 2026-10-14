@@ -8,7 +8,7 @@ from .props import WaifuPhysicsColliderSet, WaifuPhysicsBoneName
 VALUE_NAMES = ("enabled", "max_distance", "density", "min_mass", "gravity_scale", "damping", "local_damping",
                "linear_velocity_scale", "angular_velocity_scale", "iterations", "max_iterations", "substeps",
                "edge_stiffness", "bending_stiffness", "area_stiffness", "tether_stiffness", "tether_scale",
-               "anim_drive_stiffness", "anim_drive_damping", "thickness", "friction", "teleport_distance",
+               "anim_drive_stiffness", "anim_drive_damping", "thickness", "friction", "drag", "lift", "teleport_distance",
                "use_all_colliders", "use_scene_colliders", "custom_collider_sets")
 
 
@@ -46,6 +46,10 @@ class WaifuClothSetup(PropertyGroup):
     anim_drive_damping: unit("Shape Hold Damping", 1)
     thickness: FloatProperty(name="Collision Thickness", default=0.01, min=0, subtype="DISTANCE", update=changed)
     friction: unit("Friction", 0.8)
+    drag: FloatProperty(name="Air Drag", default=0.035, min=0, max=10, soft_max=1, update=changed,
+                        description="How strongly air resists the cloth moving through it")
+    lift: FloatProperty(name="Air Lift", default=0.035, min=0, max=10, soft_max=1, update=changed,
+                        description="How strongly air flowing across the cloth pushes it sideways")
     iterations: IntProperty(name="Iterations", default=1, min=1, max=100, update=changed)
     max_iterations: IntProperty(name="Max Iterations", default=10, min=1, max=100, update=changed)
     substeps: IntProperty(name="Substeps", default=1, min=1, max=32, update=changed,

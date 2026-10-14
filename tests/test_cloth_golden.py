@@ -24,7 +24,8 @@ for fixture in golden["fixtures"]:
     channels = np.zeros((len(rest), 3), np.float32)
     channels[:, 0] = fixture["mask"]
     mesh = build(rest, fixture["triangles"], channels, Settings(max_distance=golden["max_distance"]))
-    system = System([mesh], gravity=(0, 0, -980))
+    # The Cloth Asset component steps by the frame's time: no step filtering.
+    system = System([mesh], gravity=(0, 0, -980), time_smoothing=False)
     system.reset([rest])
     previous = rest
     errors = []

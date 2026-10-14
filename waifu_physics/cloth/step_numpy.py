@@ -1,136 +1,169 @@
-"""Float32 reference for the default FEvolution PBD path; see cloth-reference.md."""
+"""Float32 reference for one cloth substep: the same operations, in the same order, as step.c.
+
+Constraints of one colour share no free particle, so each colour is applied as one vectorised batch. Dot products
+are written out ((x*x + y*y) + z*z) because a matrix product may round differently from the C loop.
+"""
 import numpy as np
 
 NAME = "numpy"
 F32 = np.float32
+ZERO, ONE = F32(0), F32(1)
 
 
-def _norm(v):
-    return np.sqrt(np.sum(v*v, axis=-1))
+def _dot(u, w):
+    return (u[:, 0]*w[:, 0] + u[:, 1]*w[:, 1]) + u[:, 2]*w[:, 2]
 
 
-def _springs(s, g, name, stiffness):
-    if stiffness == 0:
+def _hold_lengths(s, g, name, k):
+    """Pull each pair toward its rest length, sharing the correction by inverse mass."""
+    if k == 0:
         return
-    singular = {"edges": "edge", "tethers": "tether"}.get(name, name)
-    rest = getattr(s, singular+"_length")
-    constraints = getattr(s, name)
-    for start, end in s._batches[name][g]:
-        a, b = constraints[start:end].T
-        diff = s.p[a]-s.p[b]
-        length = _norm(diff)
-        w = s.inv_mass[b]+s.inv_mass[a]
-        small = np.sum(diff*diff, axis=1) < F32(1e-4)
-        direction = diff/np.maximum(length[:, None], F32(1e-8))
-        direction[small] = [1, 0, 0]
-        length[small] = 0
-        delta = (length-rest[start:end])[:, None]*direction
-        delta = stiffness*delta/np.maximum(w[:, None], F32(1e-8))
-        delta[w == 0] = 0
-        s.p[a] -= s.inv_mass[a, None]*delta
-        s.p[b] += s.inv_mass[b, None]*delta
+    rest_name = {"edges": "edge_length", "bending": "bending_length"}[name]
+    pairs, rest = getattr(s, name), getattr(s, rest_name)
+    for first, last in s._batches[name][g]:
+        a, b = pairs[first:last].T
+        wa, wb = s.inv_mass[a], s.inv_mass[b]
+        wsum = wa + wb
+        e = s.p[a] - s.p[b]
+        len2 = _dot(e, e)
+        coincident = len2 < F32(1e-4)
+        length = np.where(coincident, ZERO, np.sqrt(len2))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            unit = e / length[:, None]
+        unit[coincident] = [1, 0, 0]
+        moving = wsum > 0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lam = np.where(moving, (k*(length - rest[first:last])) / np.where(moving, wsum, ONE), ZERO)
+        s.p[a] -= (wa*lam)[:, None]*unit
+        s.p[b] += (wb*lam)[:, None]*unit
 
 
-def _area(s, g, stiffness):
-    if stiffness == 0:
+def _hold_areas(s, g, k):
+    """Area springs: vertex a against the point at t along edge c->b, boosted by 2 / (1 + max(t, 1-t))."""
+    if k == 0:
         return
-    for start, end in s._batches["area"][g]:
-        a, b, c = s.area[start:end].T
-        bary = s.area_bary[start:end]
-        diff = s.p[a]-((s.p[b]-s.p[c])*bary[:, None]+s.p[c])
-        length = _norm(diff)
-        w = (s.inv_mass[c]*(F32(1)-bary)+s.inv_mass[b]*bary)+s.inv_mass[a]
-        valid = (length > 1e-8) & (w > 0)
-        # The axial rule's extra multiplier is intentional (not textbook PBD).
-        multiplier = F32(2)/(np.maximum(bary, F32(1)-bary)+F32(1))
-        direction = diff/np.maximum(length[:, None], F32(1e-8))
-        delta = (length-s.area_length[start:end])[:, None]*direction
-        delta = stiffness*delta/np.maximum(w[:, None], F32(1e-8))
-        delta[~valid] = 0
-        s.p[a] -= (multiplier*s.inv_mass[a])[:, None]*delta
-        s.p[b] += (multiplier*s.inv_mass[b]*bary)[:, None]*delta
-        s.p[c] += (multiplier*s.inv_mass[c]*(F32(1)-bary))[:, None]*delta
+    for first, last in s._batches["area"][g]:
+        a, b, d = s.area[first:last].T
+        t = s.area_bary[first:last]
+        u = ONE - t
+        wa = s.inv_mass[a]
+        wq = s.inv_mass[b]*t + s.inv_mass[d]*u
+        wsum = wa + wq
+        e = s.p[a] - (s.p[b]*t[:, None] + s.p[d]*u[:, None])
+        length = np.sqrt(_dot(e, e))
+        valid = (length > F32(1e-8)) & (wsum > 0)
+        safe_length = np.where(valid, length, ONE)
+        unit = e / safe_length[:, None]
+        lam = (k*(length - s.area_length[first:last])) / np.where(valid, wsum, ONE)
+        push = (F32(2) / (ONE + np.maximum(t, u))) * lam
+        push[~valid] = 0
+        s.p[a] -= (push*wa)[:, None]*unit
+        s.p[b] += ((push*s.inv_mass[b])*t)[:, None]*unit
+        s.p[d] += ((push*s.inv_mass[d])*u)[:, None]*unit
+
+
+def _shape_distance(shape, q):
+    """Signed distance from points (in the shape's frame) to the shape, and the outward normals there."""
+    kind = int(shape[0])
+    outward = np.zeros_like(q)
+    if kind in (0, 2, 3):
+        half = shape[15]
+        along = np.zeros(len(q), np.float32) if kind == 0 else np.minimum(np.maximum(q[:, 2], -half), half)
+        if kind == 3:
+            radius = (shape[14] + (shape[13] - shape[14]) * ((along + half) / (F32(2)*half)) if half > F32(1e-8)
+                      else np.full(len(q), max(shape[13], shape[14]), np.float32))
+        else:
+            radius = np.full(len(q), shape[13], np.float32)
+        off = q.copy()
+        off[:, 2] = q[:, 2] - along
+        length = np.sqrt(_dot(off, off))
+        far = length > F32(1e-8)
+        outward[far] = off[far] / length[far, None]
+        outward[~far, 0] = 1
+        return length - radius, outward
+    if kind == 4:
+        beyond = np.abs(q) - shape[16:19]
+        clipped = np.maximum(beyond, ZERO)
+        face = np.argmax(beyond, axis=1)
+        rows = np.arange(len(q))
+        deepest = beyond[rows, face]
+        length = np.sqrt(_dot(clipped, clipped))
+        far = length > F32(1e-8)
+        signed = np.where(q < 0, -clipped, clipped)
+        outward[far] = signed[far] / length[far, None]
+        inside = rows[~far]
+        outward[inside, face[inside]] = np.where(q[inside, face[inside]] < 0, -1, 1)
+        return length + np.minimum(deepest, ZERO), outward
+    outward[:, 2] = 1
+    return q[:, 2].copy(), outward
 
 
 def _collide(s, g):
     start, end = s.starts[g:g+2]
     ids = np.arange(start, end)[s.inv_mass[start:end] > 0]
-    thick, friction = s.params[g, 6:8]
+    thickness, friction = s.params[g, 6], s.params[g, 7]
     for shape in s.shapes[s.shape_starts[g]:s.shape_starts[g+1]]:
-        kind = int(shape[0])
-        rotation = shape[4:13].reshape(3, 3)
-        local = (s.p[ids]-shape[1:4])@rotation
-        normal = np.zeros_like(local)
-        if kind in (0, 2, 3):
-            diff = local.copy()
-            radius = np.full(len(ids), shape[13], np.float32)
-            if kind in (2, 3):
-                z = np.clip(local[:, 2], -shape[15], shape[15])
-                diff[:, 2] -= z
-                if kind == 3:
-                    if shape[15] > 1e-8:
-                        radius = shape[14]+(shape[13]-shape[14])*(z+shape[15])/(F32(2)*shape[15])
-                    else:
-                        radius.fill(max(shape[13], shape[14]))
-            length = _norm(diff)
-            nonzero = length > 1e-8
-            normal[nonzero] = diff[nonzero]/length[nonzero, None]
-            normal[~nonzero, 0] = 1  # deterministic undefined-normal convention
-            phi = length-radius
-        elif kind == 4:
-            q = np.abs(local)-shape[16:19]
-            outside = np.maximum(q, 0)
-            length = _norm(outside)
-            mask = length > 1e-8
-            normal[mask] = outside[mask]*np.where(local[mask] < 0, -1, 1)/length[mask, None]
-            axis = np.argmax(q, axis=1)
-            rows = np.arange(len(ids))[~mask]
-            normal[rows, axis[~mask]] = np.where(local[rows, axis[~mask]] < 0, -1, 1)
-            phi = length+np.minimum(np.max(q, axis=1), 0)
-        else:
-            normal[:, 2] = 1
-            phi = local[:, 2]
-        penetration = thick-phi
-        hit = penetration > 0
-        rows = ids[hit]
-        n = normal[hit]@rotation.T
-        s.p[rows] += penetration[hit, None]*n
-        if friction > 1e-4:
-            point_velocity = shape[19:22]+np.cross(shape[22:25], s.p[rows]-shape[1:4])
-            displacement = (s.p[rows]-s.x[rows])-point_velocity*s.step_dt
-            tangent = displacement-n*np.sum(displacement*n, axis=1)[:, None]
-            length = _norm(tangent)
-            ratio = np.minimum(penetration[hit]*friction, length)/np.maximum(length, F32(1e-8))
-            s.p[rows] -= ratio[:, None]*tangent
+        rot = shape[4:13].reshape(3, 3)
+        rel = s.p[ids] - shape[1:4]
+        q = (rel[:, 0:1]*rot[0] + rel[:, 1:2]*rot[1]) + rel[:, 2:3]*rot[2]
+        distance, outward = _shape_distance(shape, q)
+        depth = thickness - distance
+        hit = depth > 0
+        rows, depth, outward = ids[hit], depth[hit], outward[hit]
+        normal = (outward[:, 0:1]*rot[:, 0] + outward[:, 1:2]*rot[:, 1]) + outward[:, 2:3]*rot[:, 2]
+        s.p[rows] += depth[:, None]*normal
+        if friction > F32(1e-4):
+            # Remove the sliding part of the step relative to the collider's surface, up to friction x depth.
+            arm = s.p[rows] - shape[1:4]
+            spin = shape[22:25]
+            surface = np.empty_like(arm)
+            surface[:, 0] = shape[19] + (spin[1]*arm[:, 2] - spin[2]*arm[:, 1])
+            surface[:, 1] = shape[20] + (spin[2]*arm[:, 0] - spin[0]*arm[:, 2])
+            surface[:, 2] = shape[21] + (spin[0]*arm[:, 1] - spin[1]*arm[:, 0])
+            slip = (s.p[rows] - s.x[rows]) - surface*s.step_dt
+            across = _dot(slip, normal)
+            tangent = slip - normal*across[:, None]
+            slide = np.sqrt(_dot(tangent, tangent))
+            sliding = slide > F32(1e-8)
+            keep = np.minimum((friction*depth[sliding]) / slide[sliding], ONE)
+            s.p[rows[sliding]] -= keep[:, None]*tangent[sliding]
 
 
 def simulate_once(s):
-    dynamic = s.inv_mass > 0
-    s.v[dynamic] += s.acceleration[dynamic]*s.step_dt
-    s.v[dynamic] += s.local_dv[dynamic]
+    h = s.step_dt
+    free = s.inv_mass > 0
+    # Forces change velocity, then the prediction starts from it; kinematic particles sit on their targets.
+    s.v[free] += s.acceleration[free]*h
+    s.v[free] += s.local_dv[free]
     s.p[:] = s.target
     for g in range(s.ng):
         start, end = s.starts[g:g+2]
-        ids = np.arange(start, end)[dynamic[start:end]]
-        s.p[ids] = s.x[ids]+s.v[ids]*s.params[g, 0]
-        # Long range attachment applies once after the initial guess.
+        ids = np.arange(start, end)[free[start:end]]
+        s.p[ids] = s.x[ids] + s.v[ids]*s.params[g, 0]
+        # Tethers act once per substep, only ever pulling a particle back toward its anchor.
         for first, last in s._batches["tethers"][g]:
-            a, b = s.tethers[first:last].T
-            diff = s.p[a]-s.p[b]
-            length = _norm(diff)
-            offset = np.maximum(length-s.tether_length[first:last]*s.params[g, 5], F32(0))
-            delta = diff*(s.params[g, 4]*offset/np.maximum(length, F32(1e-8)))[:, None]
-            s.p[b] += delta
+            anchor, loose = s.tethers[first:last].T
+            e = s.p[anchor] - s.p[loose]
+            length = np.sqrt(_dot(e, e))
+            excess = length - s.tether_length[first:last]*s.params[g, 5]
+            pulling = (excess > 0) & (length > F32(1e-8))
+            pull = (s.params[g, 4]*excess[pulling]) / length[pulling]
+            s.p[loose[pulling]] += e[pulling]*pull[:, None]
         for _ in range(int(s.iterations[g])):
-            _springs(s, g, "edges", s.params[g, 1])
-            _springs(s, g, "bending", s.params[g, 2])
-            _area(s, g, s.params[g, 3])
-            diff = s.p[ids]-s.target[ids]
-            length = _norm(diff)
-            hit = length > s.max_distance[ids]
-            s.p[ids[hit]] = s.target[ids[hit]]+diff[hit]*(s.max_distance[ids[hit]]/length[hit])[:, None]
-            s.p[ids] -= s.anim_stiff[ids, None]*(s.p[ids]-s.target[ids])
-            s.p[ids] -= s.anim_damp[ids, None]*((s.p[ids]-s.x[ids])-s.anim_vel[ids]*s.step_dt)
+            _hold_lengths(s, g, "edges", s.params[g, 1])
+            _hold_lengths(s, g, "bending", s.params[g, 2])
+            _hold_areas(s, g, s.params[g, 3])
+            # Stay within the max distance of the animated position,
+            e = s.p[ids] - s.target[ids]
+            length = np.sqrt(_dot(e, e))
+            far = length > s.max_distance[ids]
+            shrink = s.max_distance[ids][far] / length[far]
+            s.p[ids[far]] = s.target[ids[far]] + e[far]*shrink[:, None]
+            # drift back toward it, and damp motion relative to the animation's.
+            pos = s.p[ids]
+            pos -= s.anim_stiff[ids, None]*(pos - s.target[ids])
+            pos -= s.anim_damp[ids, None]*((pos - s.x[ids]) - s.anim_vel[ids]*h)
+            s.p[ids] = pos
             _collide(s, g)
-    s.v[:] = (s.p-s.x)/s.step_dt
+    s.v[:] = (s.p - s.x)/h
     s.x[:] = s.p
