@@ -93,9 +93,12 @@ class WAIFU_CLOTH_PT_cloth(bpy.types.Panel):
     bl_parent_id = "WAIFU_PHYSICS_PT_main"
     bl_options = {"DEFAULT_CLOSED"}
 
+    # Hidden (2026-12-09): cloth is untested in WaifuSim, whose bone physics covers its garments, and it is out of WaifuSim's
+    # 0.1 card format. NEEDS UPDATING before it is shown again: its settings against the game's cloth, the card entry Waifu
+    # Workshop writes from them, and tests in the game. The code stays, and a scene's enabled cloth still simulates.
     @classmethod
     def poll(cls, context):
-        return context.object is not None and context.object.type == "MESH"
+        return False
 
     def draw(self, context):
         obj, layout = context.object, self.layout
