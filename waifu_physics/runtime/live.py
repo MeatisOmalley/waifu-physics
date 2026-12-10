@@ -1024,7 +1024,7 @@ def _depsgraph_updated_body(scene, depsgraph):
     current = _drop_if_stale(scene)
     if current is None:
         return
-    if frame_cache.relevant_update(current, depsgraph):
+    if frame_cache.relevant_update(current, depsgraph, in_frame=_in_frame):
         _outdate(current, "the scene changed")
         for rig in current.rigs:
             rig.refresh_keyed()
@@ -1055,20 +1055,31 @@ def _stop_after_error(scene, error):
             pass
 
 
+_in_frame = False      # inside our frame handlers: an update the cloth's read sets off there carries the frame change
+
+
 @persistent
 def _frame_changing(scene, depsgraph=None):
+    global _in_frame
+    _in_frame = True
     try:
         _frame_changing_body(scene, depsgraph)
     except Exception as error:
         _stop_after_error(scene, error)
+    finally:
+        _in_frame = False
 
 
 @persistent
 def _frame_changed(scene, depsgraph=None):
+    global _in_frame
+    _in_frame = True
     try:
         _frame_changed_body(scene, depsgraph)
     except Exception as error:
         _stop_after_error(scene, error)
+    finally:
+        _in_frame = False
 
 
 @persistent

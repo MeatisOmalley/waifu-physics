@@ -181,12 +181,19 @@ def action_print(rt, action):
     return hash(b"".join(parts))
 
 
-def relevant_update(rt, depsgraph):
+def relevant_update(rt, depsgraph, in_frame=False):
     """Does this depsgraph update change the simulation's result? Our own writes do not.
 
     Colliders are judged by their prints, since our writes move bone-parented
     colliders too (a collider deleted or unlinked shows only as its collections'
-    update); armatures by whether the update is our own."""
+    update); armatures by whether the update is our own.
+
+    in_frame: the update comes inside our own frame handler (the cloth reads the evaluated scene there), so it carries
+    the frame change, which tags every animated action. Playing live, its actions aren't printed: a print reads every
+    key (73 ms a frame on a 900-frame motion set, 155 ms on a Koikatsu rig's), and what the keys say counts only to a
+    bake, which live frames don't keep. What else an action's change does still happens: its keys' counts and mutes
+    are asked after (keys_changed), and curves come or go at the next frame (layout_changed). A bake playing is
+    printed as before."""
     import bpy
     from ..data import colliders, curves
     rig_objects = {rig.uid for rig in rt.rigs}
@@ -209,6 +216,8 @@ def relevant_update(rt, depsgraph):
         if not own and found.session_uid in cloth_inputs:
             return True
         if isinstance(found, bpy.types.Action):
+            if in_frame and rt.cache_mode != "canonical":
+                continue
             # Waifu Physics mutes and unmutes the chains' curves itself (while simulating, around saves);
             # only a change to what the keys say counts.
             printed = action_print(rt, found)
