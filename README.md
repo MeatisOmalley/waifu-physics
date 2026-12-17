@@ -75,7 +75,7 @@ Where Waifu Physics' defaults and conventions differ from Kawaii's:
 ## Development
 
 ```text
-python tools/run_tests.py            run every headless test in Blender
+python tools/run_tests.py            run every headless test in Blender but the cloth's (`run_tests.py cloth` runs those)
 python tools/run_tests.py register   run the tests whose file name contains "register"
 python tools/release.py              compile the C step (Windows), validate, build dist/waifu_physics-<version>.zip
 python tools/release.py --dll-only   only compile the C step into waifu_physics/bin/

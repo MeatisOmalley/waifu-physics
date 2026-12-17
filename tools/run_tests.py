@@ -1,6 +1,6 @@
 """Run the headless test scripts in Blender and summarise them.
 
-    python tools/run_tests.py            every tests/test_*.py
+    python tools/run_tests.py            every tests/test_*.py but the cloth's (SKIPPED)
     python tools/run_tests.py register   only tests whose name contains "register"
 
 Blender is found through the WAIFU_PHYSICS_BLENDER environment variable, or at the
@@ -15,6 +15,9 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLENDER = os.environ.get("WAIFU_PHYSICS_BLENDER",
                          r"C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe")
+# Not in a whole run: the cloth (the user, 2026-12-17: "just disable the tests. Leave the code for now"). Its panel is
+# hidden (2026-12-09) and WaifuSim has no cloth. `run_tests.py cloth` still runs them.
+SKIPPED = "test_cloth_"
 
 
 def run(path):
@@ -32,6 +35,9 @@ def main(filters):
     tests = sorted(glob.glob(os.path.join(REPO, "tests", "test_*.py")))
     if filters:
         tests = [t for t in tests if any(f in os.path.basename(t) for f in filters)]
+    else:
+        tests = [t for t in tests if not os.path.basename(t).startswith(SKIPPED)]
+        print(f"(the cloth tests are skipped: {SKIPPED}* runs only when named)")
     if not tests:
         print("no tests matched")
         return 1
