@@ -412,16 +412,26 @@ class Runtime:
         s.frame_pose_scale[self.real] = np.linalg.norm(pose[:, :3, :3], axis=1)
         s.frame_number = scene.frame_current if sample_number is None else sample_number
         wind = scene_wind(scene, self.cm)
+        # A rig's groups share what is the rig's alone: its world, that inverted, and its movement, worked out once
+        # (a .vrm's hair is a group per chain, each its own stiffness: 41 groups on VRoid's hair were 14 ms a frame
+        # of the same movement and inverses). The same inputs give the same values: nothing differs to the bit.
+        rigs_now, moved = {}, {}
         for g in range(len(self.group_props)):
+            r = self.group_props[g][0]
             rig, real = self._group(g)
-            sampled = keyed[self.group_props[g][0]]
+            sampled = keyed[r]
             props = chain_keys.Sampled(real, sampled) if sampled else real
             s.groups[g].settings = self._settings(props)
             s.groups[g].curves = group_curves.curves(real)
             self._frame_forces(g, rig, props, scene)
             s.wind[g] = wind
-            world = rig.world
-            s.world_to_sim[g] = np.linalg.inv(np.array(world.to_3x3()))
+            if r not in rigs_now:
+                world = rig.world
+                location, rotation, scale = world.decompose()
+                rigs_now[r] = (np.linalg.inv(np.array(world.to_3x3())),
+                               (np.array(location) * self.cm, (rotation.x, rotation.y, rotation.z, rotation.w), tuple(scale)))
+            to_sim, placed = rigs_now[r]
+            s.world_to_sim[g] = to_sim
             if props.use_scene_gravity:          # the scene's gravity, in world space, scaled
                 gravity = np.array(scene.gravity, dtype=float) * props.gravity_scale
                 world_space = True
@@ -429,25 +439,41 @@ class Runtime:
                 gravity = np.array(props.gravity, dtype=float)
                 world_space = props.use_world_space_gravity
             if world_space:
-                gravity = np.linalg.inv(np.array(world.to_3x3())) @ gravity
+                gravity = to_sim @ gravity
             s.gravity[g] = gravity * self.cm
-            location, rotation, scale = world.decompose()
             motion = self.motions[g]
             motion.teleport_distance = F32(props.teleport_distance * self.cm)
             motion.teleport_rotation = F32(math.degrees(props.teleport_rotation))
-            move, move_rot, teleport = motion.update(np.array(location) * self.cm,
-                                                     (rotation.x, rotation.y, rotation.z, rotation.w), tuple(scale))
+            # (a motion with the rig's and another group's previous transform moves as that one did: its result taken)
+            key = (r, id(motion.previous), motion.move_scale.tobytes())
+            hit = moved.get(key)
+            if hit is not None and hit[0] is motion.previous:
+                motion.previous, move, move_rot = hit[1], hit[2], hit[3]
+            else:
+                before = motion.previous
+                move, move_rot = motion.moved(*placed)
+                moved[key] = (before, motion.previous, move, move_rot)
             s.frame_move[g] = move
             s.frame_move_rot[g] = move_rot
-            s.teleport[g] = teleport
-        s.set_shapes([self._shapes(g, scene) for g in range(len(self.group_props))])
+            s.teleport[g] = motion.teleports(move, move_rot)
+        found = {}
+        s.set_shapes([self._shapes(g, scene, found) for g in range(len(self.group_props))])
         s.resolve_settings()
 
-    def _shapes(self, g, scene):
+    def _shapes(self, g, scene, found=None):
         """This frame's colliders for a group (colliders.group_colliders), in its armature's space (Kawaii's
         Update*Limits, once a frame). Read ahead of evaluation, a collider on a bone whose pose was rebuilt for
-        this frame (Rig.read_ahead) moves with it; any other is where Blender last evaluated it."""
+        this frame (Rig.read_ahead) moves with it; any other is where Blender last evaluated it.
+        found: this frame's, by rig and the colliders a group takes, for the groups after it that take the same (a
+        group per chain each scanned the scene and placed every collider again: 10 ms a frame on 41 groups)."""
         rig, props = self._group(g)
+        if props.use_all_colliders:
+            key = (rig.uid, "all")
+        else:
+            key = (rig.uid, props.use_scene_colliders,
+                   tuple(armature.session_uid for armature in collider_objects.sources(props)))
+        if found is not None and key in found:
+            return found[key]
         to_armature = np.linalg.inv(np.array(rig.world))
         shapes = []
         for obj in collider_objects.group_colliders(props, scene):
@@ -455,6 +481,8 @@ class Runtime:
             shape = collider_objects.shape_of(obj, rig.obj, self.cm, matrix=matrix)
             if shape is not None:
                 shapes.append(shape)
+        if found is not None:
+            found[key] = shapes
         return shapes
 
     def _collider_world(self, obj):
@@ -545,11 +573,21 @@ class Runtime:
             self._step_tiers(seconds)
         finally:
             s.max_substeps = old_cap
+        consumed = {}           # (a rig's groups with one previous transform advance alike: _read's sharing)
         for g in range(len(self.group_props)):
+            r = self.group_props[g][0]
+            motion = self.motions[g]
+            key = (r, id(motion.previous))
+            hit = consumed.get(key)
+            if hit is not None and hit[0] is motion.previous:
+                motion.previous = hit[1]
+                continue
+            before = motion.previous
             rig, _props = self._group(g)
             location, rotation, scale = rig.world.decompose()
-            self.motions[g].consume(s.consume_fraction, np.array(location) * self.cm,
-                                    (rotation.x, rotation.y, rotation.z, rotation.w), tuple(scale))
+            motion.consume(s.consume_fraction, np.array(location) * self.cm,
+                           (rotation.x, rotation.y, rotation.z, rotation.w), tuple(scale))
+            consumed[key] = (before, motion.previous)
         self._write()
 
         if self.cloth is not None:

@@ -304,6 +304,12 @@ class ComponentMotion:
 
     def update(self, location, rotation, scale):
         """(move vector, move rotation, teleport) for this frame."""
+        move, move_rotation = self.moved(location, rotation, scale)
+        return move, move_rotation, self.teleports(move, move_rotation)
+
+    def moved(self, location, rotation, scale):
+        """(move vector, move rotation): update's movement, which the teleport thresholds don't change. Motions with
+        the same previous transform and move scale move alike (live.py shares it between a rig's groups)."""
         location, rotation, scale = (np.asarray(v, F64) for v in (location, rotation, scale))
         if self.previous is None:
             self.previous = (location.copy(), rotation.copy(), scale.copy())
@@ -313,13 +319,17 @@ class ComponentMotion:
         move = move * self.move_scale
         inverse = np.array([-rotation[0], -rotation[1], -rotation[2], rotation[3]])
         move_rotation = ue.quat_multiply(inverse[None], prev_rotation[None])[0]
+        return move, move_rotation
+
+    def teleports(self, move, move_rotation):
+        """Whether the movement is a teleport by this motion's thresholds."""
         teleport = False
         if self.teleport_distance > 0 and (move @ move) > F64(self.teleport_distance) * F64(self.teleport_distance):
             teleport = True
         angle = 2.0 * math.acos(max(-1.0, min(1.0, move_rotation[3])))
         if self.teleport_rotation > 0 and F32(math.degrees(angle)) > self.teleport_rotation:
             teleport = True
-        return move, move_rotation, teleport
+        return teleport
 
     def consume(self, fraction, location, rotation, scale):
         """Advance the previous transform by the consumed fraction of the frame."""

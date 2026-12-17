@@ -282,8 +282,19 @@ class System:
     # ---------------------------------------------------------------- settings
     def resolve_settings(self):
         """Each point's settings: the group's value times its curve at the point's length rate
-        (UpdatePhysicsSettingsOfModifyBones, Simulation.cpp:203; multipliers are always 1)."""
+        (UpdatePhysicsSettingsOfModifyBones, Simulation.cpp:203; multipliers are always 1).
+        A group whose settings and curves are what they were last time is skipped: its points' values are the same
+        (each point's length rate is fixed for the system, and nothing else writes these arrays). Live playback
+        resolves every frame, and a .vrm's hair is a group per chain: 41 groups were 10 ms a frame."""
+        resolved = self.__dict__.setdefault("_resolved", {})
         for index, grp in enumerate(self.groups):
+            settings = tuple(grp.settings[name] for name in SETTINGS)
+            curves = tuple(sorted(grp.curves.items()))
+            was = resolved.get(index)
+            if (was is not None and was[0] == settings and len(was[1]) == len(curves)
+                    and all(a[0] == b[0] and a[1] is b[1] for a, b in zip(was[1], curves))):
+                continue
+            resolved[index] = (settings, curves)
             rows = self.group == index
             rate = self.length_rate[rows]
 
