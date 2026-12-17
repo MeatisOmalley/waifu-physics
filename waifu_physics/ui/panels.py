@@ -140,9 +140,9 @@ def _draw_groups(layout, context):
             continue
         lists = box.row()
         lists.active = rig == obj                # other armatures' lists are dimmed: not being edited
-        lists.template_list("WAIFU_PHYSICS_UL_groups", rig.name, rig.waifu_physics, "groups", rig.waifu_physics,
-                            "active_group", rows=len(rig.waifu_physics.groups),
-                            maxrows=len(rig.waifu_physics.groups))
+        lists.template_list("WAIFU_PHYSICS_UL_groups", f"{rig.name}:groups", rig.waifu_physics, "groups", rig.waifu_physics,
+                            "active_group", rows=min(len(rig.waifu_physics.groups), 5),
+                            maxrows=8)    # (8 rows tall at first, then it scrolls; its grip drags it as tall or short as wanted)
     if obj is not None and obj.type == "ARMATURE":
         row = layout.row(align=True)
         row.operator("waifu_physics.group_add", icon="PLUS")
